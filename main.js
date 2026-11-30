@@ -4,17 +4,18 @@ const VIEW = 'skill-insight-view';
 const LEGACY_ROOT = '4-运转中心/技能治理/';
 const DEFAULT_ROOT = 'Skill Insight/';
 const LEGACY_HISTORY = '.system/skill-history/';
-const DEFAULT_SOURCES = ['.agents/skills', '.claude/skills', '.codex/skills'];
+const DEFAULT_SOURCES = ['.agents/skills', '.claude/skills', '.codex/skills', '.claudian/skills'];
 const DAY = 86400000;
-const TRANSCRIPT_AGENTS = [['codex', 'Codex'], ['claude', 'Claude Code']];
+const TRANSCRIPT_AGENTS = [['codex', 'Codex'], ['claude', 'Claude Code'], ['dsh', 'DSH']];
 const SKILL_PATH_RE = /skills[/\\]([^/\\]+)[/\\]SKILL\.md/giu;
-const INGEST_VERSION = 7; // 口径升级时清空旧自动记录重采（v7：用户消息 $技能 调用逐次计数，路径读取信号仅作兜底）
+const INGEST_VERSION = 8; // 口径升级时清空旧自动记录重采（v8：接入 DSH 后端转录 + 斜杠调用信号 + 注册表 devices 布局）
 
 // Claudian 后端 providerId → 采集 agent 归一化
 function claudianProvider(value) {
   const p = String(value || '').toLowerCase();
   if (p.startsWith('codex')) return 'codex';
   if (p.startsWith('claude') || p.startsWith('anthropic')) return 'claude';
+  if (p.startsWith('deepseek') || p === 'dsh') return 'dsh';
   return null; // TODO: grok / opencode / pi 等后端接入位
 }
 
@@ -42,7 +43,9 @@ function claudeProjectToken(vaultBase) {
 function defaultTranscriptRoot(agent) {
   const path = require('node:path');
   const home = require('node:os').homedir();
-  return agent === 'claude' ? path.join(home, '.claude', 'projects') : path.join(home, '.codex', 'sessions');
+  if (agent === 'claude') return path.join(home, '.claude', 'projects');
+  if (agent === 'dsh') return path.join(home, '.dsh', 'sessions');
+  return path.join(home, '.codex', 'sessions');
 }
 
 function normalizeSkillHint(value) {
@@ -118,6 +121,12 @@ function commandTextsOf(line, out = []) {
       else if (typeof cmd === 'string') out.push(cmd);
     }
   }
+  // DSH 工具调用参数（read/grep/pwsh 等的 arguments 串）参与路径信号匹配
+  if (line.type === 'tool/call' || line.type === 'tool/ptc-dispatch') {
+    const args = line.data?.arguments;
+    if (typeof args === 'string') out.push(args);
+    else if (args && typeof args === 'object') out.push(collectStrings(args).join('\n'));
+  }
   return toolUseCommandTexts(line, out);
 }
 
@@ -136,10 +145,75 @@ function userMessageTexts(line, agent, out = []) {
       for (const item of content) if (item && item.type === 'text' && typeof item.text === 'string') out.push(item.text);
     }
   }
+  // DSH：仅真实用户发言（kind='user'）。plugin=系统注入，skill-catalog=技能目录清单注入——都排除
+  if (agent === 'dsh' && line.type === 'user/message' && line.data?.source?.kind === 'user') {
+    const content = line.data?.content;
+    if (Array.isArray(content)) for (const item of content) if (item && typeof item.text === 'string') out.push(item.text);
+  }
   return out;
 }
 
 const MENTION_RE = /\$([A-Za-z0-9][A-Za-z0-9_-]*)/gu;
+// DSH 用户消息里的斜杠调用（如 /obsidian-excalidraw-cli）：取独立的 /技能名 记号
+const SLASH_RE = /(?:^|[\s(（【\[>'"，。；、！？])\/([A-Za-z0-9][A-Za-z0-9_-]*)/gu;
+
+// DSH 转录（session*.zstd）：zstd 多帧解码。Node 22.15+ 原生支持；
+// 运行时缺失时返回 null，采集层跳过并提示。
+const ZSTD_MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
+function zstdDecodeText(file) {
+  let zlib;
+  try { zlib = require('node:zlib'); } catch { return null; }
+  if (typeof zlib.zstdDecompressSync !== 'function') return null;
+  let buf;
+  try { buf = require('node:fs').readFileSync(file); } catch { return null; }
+  const frames = [];
+  for (let idx = buf.indexOf(ZSTD_MAGIC); idx >= 0; idx = buf.indexOf(ZSTD_MAGIC, idx + 1)) frames.push(idx);
+  if (!frames.length) return null;
+  const parts = [];
+  for (let i = 0; i < frames.length; i++) {
+    const end = i + 1 < frames.length ? frames[i + 1] : buf.length;
+    try { parts.push(zlib.zstdDecompressSync(buf.subarray(frames[i], end))); } catch { /* 坏帧跳过 */ }
+  }
+  return Buffer.concat(parts).toString('utf8');
+}
+
+// 从解码后的 DSH 转录文本中取 session 头（cwd / 会话 id / 起始时间）
+function dshSessionHeader(text) {
+  for (const raw of text.split('\n')) {
+    if (!raw.trim()) continue;
+    try {
+      const line = JSON.parse(raw);
+      if (line.type === 'session') return { id: String(line.id || ''), cwd: String(line.cwd || ''), createdAt: line.createdAt };
+    } catch { /* 坏行跳过 */ }
+  }
+  return null;
+}
+
+// 递归收集 DSH 转录文件（<root>/<cwd编码>/session-*/session*.zstd）
+async function walkDshFiles(fs, path, root, depth = 0) {
+  if (depth > 3) return [];
+  let entries;
+  try { entries = await fs.readdir(root, { withFileTypes: true }); } catch { return []; }
+  const files = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const full = path.join(root, entry.name);
+    if (entry.isDirectory()) files.push(...await walkDshFiles(fs, path, full, depth + 1));
+    else if (entry.isFile() && /^session.*\.zstd$/u.test(entry.name)) files.push(full);
+  }
+  return files;
+}
+
+// DSH 显式技能加载信号：tool/call / tool/ptc-dispatch 且 data.name==='skill'，arguments 为 JSON 串
+function dshSkillHints(line, out = []) {
+  if ((line.type === 'tool/call' || line.type === 'tool/ptc-dispatch') && String(line.data?.name || '').toLowerCase() === 'skill') {
+    const args = line.data?.arguments;
+    if (typeof args === 'string') {
+      try { out.push(String(JSON.parse(args).name || '')); } catch { const m = args.match(/"name"\s*:\s*"([^"]+)"/u); if (m) out.push(m[1]); }
+    } else if (args && typeof args === 'object') out.push(String(args.name || ''));
+  }
+  return out;
+}
 
 function vaultSource(value) {
   const source = value.replace(/\\/g, '/').trim().replace(/^\/+|\/+$/g, '');
@@ -1272,12 +1346,14 @@ module.exports = class SkillInsightPlugin extends Plugin {
   }
 
   async setTranscriptConfig(agent, patch) {
-    if (!this.settings.transcripts[agent]) throw new Error(`未知的转录来源：${agent}`);
+    if (!TRANSCRIPT_AGENTS.some(([key]) => key === agent)) throw new Error(`未知的转录来源：${agent}`);
+    if (!this.settings.transcripts || typeof this.settings.transcripts !== 'object') this.settings.transcripts = {};
     this.settings.transcripts[agent] = { globalScan: Boolean(patch.globalScan), root: String(patch.root || '').trim() };
     await this.persist();
   }
 
-  // 读 Claudian 会话注册表（vault 内 .claudian/sessions/conv-*.meta.json）：
+  // 读 Claudian 会话注册表（vault 内 .claudian/sessions/ 的 conv-*.meta.json）：
+  // 兼容两种布局——顶层散放（旧）与 devices/<设备号>/ 子目录（11 月起新布局）。
   // 每条给出 providerId 与 sessionFilePath（指向本机后端转录文件），
   // 以官方账本为准精准圈定「本 vault 发起的会话」，替代盲扫全局目录（dsh-context 同款设计）。
   async readClaudianRegistry() {
@@ -1285,13 +1361,26 @@ module.exports = class SkillInsightPlugin extends Plugin {
     const path = require('node:path');
     let dir;
     try { dir = path.join(this.app.vault.adapter.getBasePath(), '.claudian', 'sessions'); } catch { return []; }
-    let entries;
-    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return []; }
+    const metas = []; // {name, filePath}
+    const scanDir = async (subdir, depth) => {
+      let entries;
+      try { entries = await fs.readdir(subdir, { withFileTypes: true }); } catch { return; }
+      for (const entry of entries) {
+        const full = path.join(subdir, entry.name);
+        if (entry.isDirectory() && entry.name.startsWith('devices') && depth === 0) {
+          await scanDir(full, depth + 1); // devices/<设备号>/conv-*.meta.json
+        } else if (entry.isDirectory() && depth === 1 && entry.name.startsWith('device-')) {
+          await scanDir(full, depth + 1);
+        } else if (entry.isFile() && entry.name.startsWith('conv-') && entry.name.endsWith('.meta.json')) {
+          metas.push({ name: entry.name, filePath: full });
+        }
+      }
+    };
+    await scanDir(dir, 0);
     const out = [];
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.startsWith('conv-') || !entry.name.endsWith('.meta.json')) continue;
+    for (const metaFile of metas) {
       try {
-        const meta = JSON.parse(await fs.readFile(path.join(dir, entry.name), 'utf8'));
+        const meta = JSON.parse(await fs.readFile(metaFile.filePath, 'utf8'));
         const provider = claudianProvider(meta.providerId);
         if (!provider) continue;
         const state = meta.providerState && typeof meta.providerState === 'object' ? meta.providerState : {};
@@ -1303,6 +1392,7 @@ module.exports = class SkillInsightPlugin extends Plugin {
           provider,
           sessionId: String(meta.sessionId || state.threadId || ''),
           sessionFilePath: String(state.sessionFilePath || ''),
+          home: String(state.home || ''),
           lastActivityAt: activityIso,
         });
       } catch { /* 坏 meta 跳过 */ }
@@ -1350,7 +1440,24 @@ module.exports = class SkillInsightPlugin extends Plugin {
         try { const st = await fs.stat(entry.sessionFilePath); if (st.isFile()) { files.add(entry.sessionFilePath); continue; } } catch { /* 可能已归档压缩 */ }
         try { await fs.stat(`${entry.sessionFilePath}.zst`); archived++; continue; } catch { /* 注册表陈旧，交给 cwd 判定 */ }
       }
-      if (config.globalScan) {
+      let zstdMissing = false;
+      if (agent === 'dsh') {
+        // DSH：转录是 zstd 压缩包（session*.zstd），注册表条目通常缺 sessionFilePath，
+        // 按 session 头里的 cwd 判定「本 vault 发起」；判定结果缓存（cwd 不会变，避免每次全量解码）
+        if (!this.store.ingest.dshNonVault || typeof this.store.ingest.dshNonVault !== 'object') this.store.ingest.dshNonVault = {};
+        const nonVault = this.store.ingest.dshNonVault;
+        for (const file of await walkDshFiles(fs, path, root)) {
+          if (files.has(file) || nonVault[file]) continue;
+          if (config.globalScan) { files.add(file); continue; }
+          const decoded = zstdDecodeText(file);
+          if (decoded === null) { zstdMissing = true; continue; }
+          const header = dshSessionHeader(decoded);
+          if (!header) continue;
+          const cwd = String(header.cwd || '').replace(/\\/g, '/').replace(/\/+$/g, '').toLowerCase();
+          if (cwd === vaultBase) files.add(file);
+          else nonVault[file] = 1;
+        }
+      } else if (config.globalScan) {
         // 兜底开关：额外扫描全局转录目录（统计非本 vault 发起的使用），默认关
         for (const file of await walkJsonl(fs, path, root)) files.add(file);
       } else {
@@ -1364,7 +1471,7 @@ module.exports = class SkillInsightPlugin extends Plugin {
         }
       }
       if (!files.size) {
-        reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个已压缩归档跳过），无可读转录文件`);
+        reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个已压缩归档跳过），无可读转录文件${zstdMissing ? '（Node 运行时缺少 zstd 支持，DSH 转录已跳过）' : ''}`);
         continue;
       }
       let agentAdded = 0;
@@ -1376,25 +1483,37 @@ module.exports = class SkillInsightPlugin extends Plugin {
         let start = Number(offsets[file]) || 0;
         if (start > stat.size) start = 0; // 文件被重写/截断时重新读取
         if (start === stat.size) continue;
-        let buffer;
-        try {
-          const handle = await fs.open(file, 'r');
+        let complete = '';
+        let cursor = start;
+        if (agent === 'dsh') {
+          // zstd 无字节级增量语义：文件有新增就整包解码重解析，靠 auto_key 确定性去重
+          const decoded = zstdDecodeText(file);
+          if (decoded === null) { zstdMissing = true; continue; }
+          complete = decoded;
+          cursor = 0;
+          offsets[file] = stat.size;
+        } else {
+          let buffer;
           try {
-            buffer = Buffer.alloc(stat.size - start);
-            await handle.read(buffer, 0, buffer.length, start);
-          } finally { await handle.close(); }
-        } catch { continue; }
-        const text = buffer.toString('utf8');
-        const newline = text.lastIndexOf('\n');
-        if (newline < 0) continue; // 尾部行尚未写完整，等下次追加
-        const complete = text.slice(0, newline + 1);
+            const handle = await fs.open(file, 'r');
+            try {
+              buffer = Buffer.alloc(stat.size - start);
+              await handle.read(buffer, 0, buffer.length, start);
+            } finally { await handle.close(); }
+          } catch { continue; }
+          const text = buffer.toString('utf8');
+          const newline = text.lastIndexOf('\n');
+          if (newline < 0) continue; // 尾部行尚未写完整，等下次追加
+          complete = text.slice(0, newline + 1);
+        }
         const mtime = stat.mtime.toISOString();
-        const fileSession = path.basename(file, '.jsonl');
+        const fileSession = path.basename(path.dirname(file)).startsWith('session-')
+          ? path.basename(path.dirname(file))
+          : path.basename(file, '.jsonl');
         let sessionId = fileSession;
         let sessionTime = ''; // 会话起始时间，作行时间戳缺失时的兜底
         const recorded = new Set(); // 本会话已记账的技能（路径信号按会话去重）
         const fileRecords = []; // 先攒后审：跨层去重后再出账
-        let cursor = start;
         for (const raw of complete.split('\n')) {
           const lineStart = cursor;
           cursor += Buffer.byteLength(raw, 'utf8') + 1;
@@ -1405,22 +1524,31 @@ module.exports = class SkillInsightPlugin extends Plugin {
             sessionId = String(line.payload.session_id);
             if (line.timestamp) sessionTime = String(line.timestamp);
           }
+          if (agent === 'dsh' && line.type === 'session') {
+            sessionId = String(line.id || sessionId);
+            if (line.createdAt) sessionTime = new Date(line.createdAt).toISOString();
+          }
           if (sessionId === fileSession && line.sessionId) sessionId = String(line.sessionId);
-          // 时间取值链：行时间戳（UTC ISO，展示层转本地时区）→ 会话起始时间 → 文件 mtime
-          const parsed = new Date(line.timestamp || sessionTime);
+          // 时间取值链：行时间戳（UTC ISO / epoch 毫秒）→ 会话起始时间 → 文件 mtime
+          const parsed = new Date(line.timestamp ?? line.time ?? sessionTime);
           const time = Number.isNaN(parsed.getTime()) ? mtime : parsed.toISOString();
           if (!known.size) continue;
           const inWindow = !firstScan || new Date(time).getTime() >= windowStart; // 首扫只认近 7 天
           const records = []; // {skillId, kind: 'explicit'|'mention'|'read'}
-          for (const hint of findSkillToolCalls(line)) {
+          for (const hint of agent === 'dsh' ? dshSkillHints(line) : findSkillToolCalls(line)) {
             const id = normalizeSkillHint(hint);
             if (known.has(id)) records.push({ skillId: id, kind: 'explicit' });
           }
-          // 层3：用户消息中的 $技能 调用指令——每条消息每技能计 1 次调用，逐消息累加
+          // 层3：用户消息中的 $技能（各后端）/ 斜杠调用（DSH）——每条消息每技能计 1 次调用，逐消息累加
           for (const text of userMessageTexts(line, agent)) {
             const mentioned = new Set();
             for (const match of text.matchAll(MENTION_RE)) {
               if (known.has(match[1])) mentioned.add(match[1]);
+            }
+            if (agent === 'dsh') {
+              for (const match of text.matchAll(SLASH_RE)) {
+                if (known.has(match[1])) mentioned.add(match[1]);
+              }
             }
             for (const id of mentioned) records.push({ skillId: id, kind: 'mention' });
           }
@@ -1479,10 +1607,10 @@ module.exports = class SkillInsightPlugin extends Plugin {
           });
           agentAdded++;
         }
-        if (known.size) offsets[file] = cursor; // 一张卡都没有时不推进游标：首次建卡后可全量补采，不丢空白期
+        if (agent !== 'dsh' && known.size) offsets[file] = cursor; // dsh 在解码时已按压缩大小记账；其余后端：一张卡都没有时不推进游标，首次建卡后可全量补采
       }
       added += agentAdded;
-      reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个压缩归档跳过）· 本 vault 命中 ${files.size} 个转录 · 新增 ${agentAdded} 条${config.globalScan ? '（含全局兜底）' : ''}`);
+      reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个压缩归档跳过）· 本 vault 命中 ${files.size} 个转录 · 新增 ${agentAdded} 条${config.globalScan ? '（含全局兜底）' : ''}${zstdMissing ? '（部分转录缺 zstd 支持已跳过）' : ''}`);
     }
     this.store.ingest.everScanned = true; // 区分「首扫限 7 天」与「回扫不限时」
     if (rescanNote) reports.push(rescanNote);

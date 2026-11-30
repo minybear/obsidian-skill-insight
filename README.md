@@ -32,7 +32,8 @@ A desktop-only [Obsidian](https://obsidian.md) plugin that turns your AI agent s
 | --- | --- |
 | Codex CLI | `~/.codex/sessions/**/rollout-*.jsonl` (`.zst`-compressed archives are skipped) |
 | Claude Code | `~/.claude/projects/&lt;encoded-vault-path&gt;/*.jsonl` |
-| Claudian registry | `.claudian/sessions/conv-*.meta.json` in the vault, used to map sessions to this vault and to provider backends |
+| DSH (DeepSeek Harness) | `~/.dsh/sessions/&lt;encoded-cwd&gt;/session-*/session*.zstd` (multi-frame zstd, requires Node 22.15+ at runtime) |
+| Claudian registry | `.claudian/sessions/conv-*.meta.json` (top-level and `devices/&lt;device&gt;/` layouts), used to map sessions to this vault and to provider backends |
 
 ## Installation
 
