@@ -159,20 +159,33 @@ const SLASH_RE = /(?:^|[\s(（【\[>'"，。；、！？])\/([A-Za-z0-9][A-Za-z0
 
 // DSH 转录（session*.zstd）：zstd 多帧解码。Node 22.15+ 原生支持；
 // 运行时缺失时返回 null，采集层跳过并提示。
+function zstdSupported() {
+  try { return typeof require('node:zlib').zstdDecompressSync === 'function'; } catch { return false; }
+}
+// opts.frames 限解前 N 帧（cwd 判定只需第一帧）；maxPerFrame/totalCap 熔断，防异常帧 OOM 崩溃宿主。
 const ZSTD_MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
-function zstdDecodeText(file) {
+function zstdDecodeText(file, opts = {}) {
   let zlib;
   try { zlib = require('node:zlib'); } catch { return null; }
   if (typeof zlib.zstdDecompressSync !== 'function') return null;
+  const maxFrames = Number.isFinite(opts.frames) ? opts.frames : Infinity;
+  const maxPerFrame = Number.isFinite(opts.maxPerFrame) ? opts.maxPerFrame : 64 * 1024 * 1024;
+  const totalCap = Number.isFinite(opts.totalCap) ? opts.totalCap : 256 * 1024 * 1024;
   let buf;
   try { buf = require('node:fs').readFileSync(file); } catch { return null; }
   const frames = [];
   for (let idx = buf.indexOf(ZSTD_MAGIC); idx >= 0; idx = buf.indexOf(ZSTD_MAGIC, idx + 1)) frames.push(idx);
   if (!frames.length) return null;
   const parts = [];
-  for (let i = 0; i < frames.length; i++) {
+  let total = 0;
+  for (let i = 0; i < frames.length && i < maxFrames; i++) {
     const end = i + 1 < frames.length ? frames[i + 1] : buf.length;
-    try { parts.push(zlib.zstdDecompressSync(buf.subarray(frames[i], end))); } catch { /* 坏帧跳过 */ }
+    try {
+      const chunk = zlib.zstdDecompressSync(buf.subarray(frames[i], end), { maxOutputLength: maxPerFrame });
+      total += chunk.length;
+      parts.push(chunk);
+      if (total > totalCap) break; // 总量熔断： pathological 会话不再吃内存
+    } catch { /* 坏帧/超限帧跳过 */ }
   }
   return Buffer.concat(parts).toString('utf8');
 }
@@ -1446,13 +1459,14 @@ module.exports = class SkillInsightPlugin extends Plugin {
         // 按 session 头里的 cwd 判定「本 vault 发起」；判定结果缓存（cwd 不会变，避免每次全量解码）
         if (!this.store.ingest.dshNonVault || typeof this.store.ingest.dshNonVault !== 'object') this.store.ingest.dshNonVault = {};
         const nonVault = this.store.ingest.dshNonVault;
+        if (!zstdSupported()) zstdMissing = true;
         for (const file of await walkDshFiles(fs, path, root)) {
           if (files.has(file) || nonVault[file]) continue;
           if (config.globalScan) { files.add(file); continue; }
-          const decoded = zstdDecodeText(file);
-          if (decoded === null) { zstdMissing = true; continue; }
-          const header = dshSessionHeader(decoded);
-          if (!header) continue;
+          // cwd 判定只解第一帧（session 头在文件开头），避免每次全量解码大文件
+          let header = dshSessionHeader(zstdDecodeText(file, { frames: 1 }) || '');
+          if (!header) header = dshSessionHeader(zstdDecodeText(file, { frames: 4 }) || '');
+          if (!header) continue; // 头都取不到（格式异常/缺 zstd）→ 不缓存不纳入，下轮再试
           const cwd = String(header.cwd || '').replace(/\\/g, '/').replace(/\/+$/g, '').toLowerCase();
           if (cwd === vaultBase) files.add(file);
           else nonVault[file] = 1;
