@@ -2,7 +2,7 @@
 
 A desktop-only [Obsidian](https://obsidian.md) plugin that turns your AI agent sessions into an insight dashboard: which skills you use, how often, in which sessions, and how your skills evolve over time.
 
-![manifest version](https://img.shields.io/badge/version-0.9.0-blue) ![desktop only](https://img.shields.io/badge/platform-desktop-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
+![manifest version](https://img.shields.io/badge/version-0.10.4-blue) ![desktop only](https://img.shields.io/badge/platform-desktop-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
 
 ## What it does
 
@@ -52,8 +52,8 @@ Or copy `main.js`, `styles.css`, `manifest.json` into `<vault>/.obsidian/plugins
 ## Limitations
 
 - Desktop only (requires Node.js filesystem access).
-- Only Codex CLI and Claude Code transcripts are mined today; other Claudian backends are on the roadmap.
-- Transcripts that the agent CLI has already compressed to `.zst` archives cannot be parsed and are skipped.
+- Codex CLI, Claude Code and DSH (DeepSeek Harness) transcripts are mined; other Claudian backends are on the roadmap.
+- Codex archives compressed to `.zst` are skipped. DSH sessions use multi-frame Zstd and are fully supported.
 
 ### Transcript processing
 
