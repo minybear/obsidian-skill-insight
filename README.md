@@ -55,6 +55,31 @@ Or copy `main.js`, `styles.css`, `manifest.json` into `<vault>/.obsidian/plugins
 - Only Codex CLI and Claude Code transcripts are mined today; other Claudian backends are on the roadmap.
 - Transcripts that the agent CLI has already compressed to `.zst` archives cannot be parsed and are skipped.
 
+### Transcript processing
+
+The dashboard paints saved data before starting background collection. Concurrent
+collection requests share one run, and unloading the plugin cancels active reads.
+JSONL is read in 64 KiB chunks; only complete lines advance its byte checkpoint.
+Legacy checkpoints are rewound by one byte once to repair the old trailing-line
+offset error without losing the first byte of newly appended data.
+
+DSH session discovery reads only the session header. Matching transcripts are
+decoded asynchronously, one Zstd frame at a time, including concatenated and
+skippable frames. To bound memory use, a line is limited to 16 MiB, a compressed
+or decoded frame to 64 MiB, and each file read to 512 MiB of decoded data. Header
+discovery is limited to 256 KiB. Unreadable, incomplete, or over-limit files are
+reported without committing their usage records or advancing their checkpoint.
+
+### Tests
+
+Run the transcript regression tests with Node.js 22.15 or newer (Zstd support is
+required):
+
+```sh
+node --check main.js
+node --test tests/transcripts.test.cjs
+```
+
 ## License
 
 [MIT](LICENSE) © Awei (minybear)

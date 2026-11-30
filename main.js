@@ -157,47 +157,160 @@ const MENTION_RE = /\$([A-Za-z0-9][A-Za-z0-9_-]*)/gu;
 // DSH 用户消息里的斜杠调用（如 /obsidian-excalidraw-cli）：取独立的 /技能名 记号
 const SLASH_RE = /(?:^|[\s(（【\[>'"，。；、！？])\/([A-Za-z0-9][A-Za-z0-9_-]*)/gu;
 
-// DSH 转录（session*.zstd）：zstd 多帧解码。Node 22.15+ 原生支持；
-// 运行时缺失时返回 null，采集层跳过并提示。
-function zstdSupported() {
-  try { return typeof require('node:zlib').zstdDecompressSync === 'function'; } catch { return false; }
-}
-// opts.frames 限解前 N 帧（cwd 判定只需第一帧）；maxPerFrame/totalCap 熔断，防异常帧 OOM 崩溃宿主。
-const ZSTD_MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
-function zstdDecodeText(file, opts = {}) {
-  let zlib;
-  try { zlib = require('node:zlib'); } catch { return null; }
-  if (typeof zlib.zstdDecompressSync !== 'function') return null;
-  const maxFrames = Number.isFinite(opts.frames) ? opts.frames : Infinity;
-  const maxPerFrame = Number.isFinite(opts.maxPerFrame) ? opts.maxPerFrame : 64 * 1024 * 1024;
-  const totalCap = Number.isFinite(opts.totalCap) ? opts.totalCap : 256 * 1024 * 1024;
-  let buf;
-  try { buf = require('node:fs').readFileSync(file); } catch { return null; }
-  const frames = [];
-  for (let idx = buf.indexOf(ZSTD_MAGIC); idx >= 0; idx = buf.indexOf(ZSTD_MAGIC, idx + 1)) frames.push(idx);
-  if (!frames.length) return null;
-  const parts = [];
-  let total = 0;
-  for (let i = 0; i < frames.length && i < maxFrames; i++) {
-    const end = i + 1 < frames.length ? frames[i + 1] : buf.length;
-    try {
-      const chunk = zlib.zstdDecompressSync(buf.subarray(frames[i], end), { maxOutputLength: maxPerFrame });
-      total += chunk.length;
-      parts.push(chunk);
-      if (total > totalCap) break; // 总量熔断： pathological 会话不再吃内存
-    } catch { /* 坏帧/超限帧跳过 */ }
+// Bounded, asynchronous reads keep transcript work off the renderer's hot path.
+const TRANSCRIPT_CHUNK = 64 * 1024;
+const MAX_TRANSCRIPT_LINE = 16 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES = 512 * 1024 * 1024;
+const MAX_DSH_HEADER_BYTES = 256 * 1024;
+const yieldToUI = () => new Promise(resolve => setTimeout(resolve, 0));
+
+function checkCollectionAbort(signal) {
+  if (signal?.aborted) {
+    const error = new Error('采集已停止');
+    error.name = 'AbortError';
+    throw error;
   }
-  return Buffer.concat(parts).toString('utf8');
 }
 
-// 从解码后的 DSH 转录文本中取 session 头（cwd / 会话 id / 起始时间）
-function dshSessionHeader(text) {
-  for (const raw of text.split('\n')) {
-    if (!raw.trim()) continue;
+// Node 22/24 stop at the first Zstd frame. Read real frame boundaries rather
+// than searching for magic bytes inside compressed payloads, and decode async.
+async function* dshChunks(input, options) {
+  const zlib = require('node:zlib');
+  const iterator = input[Symbol.asyncIterator]();
+  let pending = Buffer.alloc(0), eof = false;
+  const take = async (length, allowEOF = false) => {
+    const parts = [];
+    let remaining = length;
+    while (remaining) {
+      checkCollectionAbort(options.signal);
+      if (!pending.length && !eof) {
+        const next = await iterator.next();
+        eof = next.done;
+        if (!eof) pending = next.value;
+      }
+      if (!pending.length) {
+        if (allowEOF && remaining === length) return null;
+        throw new Error('DSH 压缩帧尚未完整写入');
+      }
+      const count = Math.min(remaining, pending.length);
+      parts.push(pending.subarray(0, count));
+      pending = pending.subarray(count);
+      remaining -= count;
+    }
+    return Buffer.concat(parts, length);
+  };
+  while (true) {
+    const magic = await take(4, true);
+    if (!magic) return;
+    const tag = magic.readUInt32LE();
+    if (tag >= 0x184d2a50 && tag <= 0x184d2a5f) {
+      let remaining = (await take(4)).readUInt32LE();
+      while (remaining) {
+        const count = Math.min(remaining, TRANSCRIPT_CHUNK);
+        await take(count); remaining -= count;
+      }
+      continue;
+    }
+    if (tag !== 0xfd2fb528) throw new Error('DSH 压缩帧格式异常');
+    const descriptor = await take(1);
+    const flags = descriptor[0], singleSegment = !!(flags & 0x20);
+    if (flags & 0x18) throw new Error('DSH 压缩帧头无效');
+    const sizeFlag = flags >>> 6;
+    const headerBytes = (singleSegment ? 0 : 1) + [0, 1, 2, 4][flags & 3]
+      + (sizeFlag === 0 ? (singleSegment ? 1 : 0) : [0, 2, 4, 8][sizeFlag]);
+    const parts = [magic, descriptor, await take(headerBytes)];
+    let frameBytes = 5 + headerBytes;
+    while (true) {
+      const block = await take(3);
+      const value = block.readUIntLE(0, 3), type = (value >>> 1) & 3;
+      if (type === 3) throw new Error('DSH 压缩块类型无效');
+      const blockBytes = type === 1 ? 1 : value >>> 3;
+      frameBytes += 3 + blockBytes;
+      if (frameBytes > 64 * 1024 * 1024) throw new Error('DSH 压缩帧超过读取上限');
+      parts.push(block, await take(blockBytes));
+      if (value & 1) break;
+    }
+    if (flags & 4) { parts.push(await take(4)); frameBytes += 4; }
+    const decoded = await new Promise((resolve, reject) => {
+      zlib.zstdDecompress(Buffer.concat(parts, frameBytes), {
+        maxOutputLength: Math.min(options.maxBytes, 64 * 1024 * 1024),
+        params: { [zlib.constants.ZSTD_d_windowLogMax]: 27 },
+      }, (error, buffer) => {
+        if (error?.code === 'ERR_BUFFER_TOO_LARGE') reject(new Error('DSH 解压超过读取上限，已保留原读取位置'));
+        else if (error) reject(error);
+        else resolve(buffer);
+      });
+    });
+    checkCollectionAbort(options.signal);
+    for (let from = 0; from < decoded.length; from += TRANSCRIPT_CHUNK) {
+      yield decoded.subarray(from, from + TRANSCRIPT_CHUNK);
+    }
+  }
+}
+
+async function* transcriptLines(file, options = {}) {
+  const { start = 0, end, compressed = false, signal,
+    maxLineBytes = MAX_TRANSCRIPT_LINE, maxBytes = MAX_TRANSCRIPT_BYTES } = options;
+  checkCollectionAbort(signal);
+  if (end !== undefined && end < start) return;
+  if (compressed) {
+    const zlib = require('node:zlib');
+    if (typeof zlib.zstdDecompress !== 'function') {
+      const error = new Error('Node 运行时缺少 zstd 流式解压支持');
+      error.code = 'ZSTD_UNAVAILABLE';
+      throw error;
+    }
+  }
+  const input = require('node:fs').createReadStream(file, {
+    start, ...(end === undefined ? {} : { end }), highWaterMark: TRANSCRIPT_CHUNK, signal,
+  });
+  const stream = compressed ? dshChunks(input, {signal, maxBytes}) : input;
+  let parts = [], pendingBytes = 0, decodedBytes = 0;
+  let cursor = start, sliceStart = Date.now();
+  try {
+    for await (const chunk of stream) {
+      checkCollectionAbort(signal);
+      decodedBytes += chunk.length;
+      if (decodedBytes > maxBytes) throw new Error('转录超过单次读取上限，已保留原读取位置');
+      let from = 0;
+      while (from < chunk.length) {
+        const newline = chunk.indexOf(10, from);
+        const to = newline < 0 ? chunk.length : newline;
+        const part = chunk.subarray(from, to);
+        pendingBytes += part.length;
+        if (pendingBytes > maxLineBytes) throw new Error('转录单行过大，已保留原读取位置');
+        if (part.length) parts.push(part);
+        if (newline < 0) break;
+        const lineStart = cursor;
+        cursor += pendingBytes + 1; // Count the actual LF; never invent a trailing byte.
+        const raw = Buffer.concat(parts, pendingBytes).toString('utf8');
+        parts = []; pendingBytes = 0;
+        yield { raw, start: lineStart, end: cursor };
+        from = newline + 1;
+        if (Date.now() - sliceStart >= 12) {
+          await yieldToUI();
+          checkCollectionAbort(signal);
+          sliceStart = Date.now();
+        }
+      }
+    }
+    // Live JSONL tails may be incomplete. A finished compressed frame may omit LF.
+    if (compressed && pendingBytes) {
+      yield { raw: Buffer.concat(parts, pendingBytes).toString('utf8'), start: cursor, end: cursor + pendingBytes };
+    }
+  } finally {
+    input.destroy();
+  }
+}
+
+async function readDshSessionHeader(file, signal) {
+  for await (const { raw } of transcriptLines(file, {
+    compressed: true, signal, maxBytes: MAX_DSH_HEADER_BYTES, maxLineBytes: MAX_DSH_HEADER_BYTES,
+  })) {
     try {
       const line = JSON.parse(raw);
-      if (line.type === 'session') return { id: String(line.id || ''), cwd: String(line.cwd || ''), createdAt: line.createdAt };
-    } catch { /* 坏行跳过 */ }
+      if (line?.type === 'session') return { id: String(line.id || ''), cwd: String(line.cwd || ''), createdAt: line.createdAt };
+    } catch { /* Ignore non-JSON header lines, but never suppress stream errors. */ }
   }
   return null;
 }
@@ -335,22 +448,36 @@ class SkillInsightView extends ItemView {
   getIcon() { return 'activity'; }
 
   async onOpen() {
+    this.closed = false;
     if (this.plugin.initPromise) await this.plugin.initPromise; // 等待全自动初始化完成
     const fresh = await this.plugin.autoInitialize(); // 幂等重扫：运行期间新装的技能打开看板即建卡，不必等重启
     await this.refresh();
     if (!this.data.cards.length) { await this.scanSources(); return; }
     if (fresh) this.plugin.pendingRescan = true; // 有新建卡：回扫历史转录，补计未建卡期间的用量
-    await this.autoCollect(false);
+    this.collectMessage = '正在后台采集会话转录…';
+    this.render();
+    // Let Obsidian restore and paint the workspace before collecting history.
+    this.collectionTimer = setTimeout(() => {
+      this.collectionTimer = null;
+      if (!this.closed) void this.autoCollect(false);
+    }, 250);
+  }
+
+  async onClose() {
+    this.closed = true;
+    clearTimeout(this.collectionTimer);
   }
 
   async autoCollect(verbose) {
     try {
       const result = await this.plugin.collectTranscripts();
+      if (this.closed || this.plugin.collectionAbort?.signal.aborted) return;
       this.collectMessage = `本次采集：新增 ${result.added} 条使用记录。${result.reports.join(' ')}`.trim();
       if (verbose) new Notice(result.added ? `转录采集完成：新增 ${result.added} 条` : '转录采集完成：无新增');
       if (result.added) await this.refresh();
       else this.render();
     } catch (error) {
+      if (this.closed || error.name === 'AbortError') return;
       this.collectMessage = `转录采集失败：${error.message}`;
       if (verbose) new Notice(this.collectMessage);
       else this.render();
@@ -1148,6 +1275,7 @@ module.exports = class SkillInsightPlugin extends Plugin {
   async persist() { await this.saveData({ ...this.settings, store: this.store }); }
 
   async refreshStore() {
+    if (this.collectPromise) await this.collectPromise;
     const saved = await this.loadData();
     if (saved?.store) this.store = saved.store;
   }
@@ -1427,6 +1555,18 @@ module.exports = class SkillInsightPlugin extends Plugin {
   }
 
   async collectTranscripts() {
+    if (this.collectPromise) return this.collectPromise;
+    this.collectionAbort = new AbortController();
+    this.collectPromise = this.collectTranscriptsOnce(this.collectionAbort.signal)
+      .finally(() => { this.collectPromise = null; });
+    return this.collectPromise;
+  }
+
+  onunload() {
+    this.collectionAbort?.abort();
+  }
+
+  async collectTranscriptsOnce(signal) {
     const fs = require('node:fs/promises');
     const path = require('node:path');
     const known = new Set(this.store.cards.map(card => card.skill_id));
@@ -1451,10 +1591,12 @@ module.exports = class SkillInsightPlugin extends Plugin {
     const windowStart = firstScan ? Date.now() - 7 * DAY : 0;
     const autoKeys = new Set(this.store.uses.map(use => use.auto_key).filter(Boolean));
     const reports = [];
+    const legacyCursors = !this.store.ingest.cursorVersion;
     let added = 0;
     const registry = await this.readClaudianRegistry();
     const vaultBase = String(this.app.vault.adapter.getBasePath()).replace(/\\/g, '/').replace(/\/+$/g, '').toLowerCase();
     for (const [agent] of TRANSCRIPT_AGENTS) {
+      checkCollectionAbort(signal);
       const config = this.settings.transcripts[agent] || {};
       const entries = registry.filter(item => item.provider === agent);
       const root = config.root || defaultTranscriptRoot(agent);
@@ -1467,19 +1609,25 @@ module.exports = class SkillInsightPlugin extends Plugin {
         try { await fs.stat(`${entry.sessionFilePath}.zst`); archived++; continue; } catch { /* 注册表陈旧，交给 cwd 判定 */ }
       }
       let zstdMissing = false;
+      let skipped = 0;
       if (agent === 'dsh') {
         // DSH：转录是 zstd 压缩包（session*.zstd），注册表条目通常缺 sessionFilePath，
         // 按 session 头里的 cwd 判定「本 vault 发起」；判定结果缓存（cwd 不会变，避免每次全量解码）
         if (!this.store.ingest.dshNonVault || typeof this.store.ingest.dshNonVault !== 'object') this.store.ingest.dshNonVault = {};
         const nonVault = this.store.ingest.dshNonVault;
-        if (!zstdSupported()) zstdMissing = true;
         for (const file of await walkDshFiles(fs, path, root)) {
           if (files.has(file) || nonVault[file]) continue;
           if (config.globalScan) { files.add(file); continue; }
-          // cwd 判定只解第一帧（session 头在文件开头），避免每次全量解码大文件
-          let header = dshSessionHeader(zstdDecodeText(file, { frames: 1 }) || '');
-          if (!header) header = dshSessionHeader(zstdDecodeText(file, { frames: 4 }) || '');
-          if (!header) continue; // 头都取不到（格式异常/缺 zstd）→ 不缓存不纳入，下轮再试
+          checkCollectionAbort(signal);
+          let header;
+          try { header = await readDshSessionHeader(file, signal); }
+          catch (error) {
+            if (error.name === 'AbortError') throw error;
+            if (error.code === 'ZSTD_UNAVAILABLE') { zstdMissing = true; break; }
+            skipped++;
+            continue;
+          }
+          if (!header) continue;
           const cwd = String(header.cwd || '').replace(/\\/g, '/').replace(/\/+$/g, '').toLowerCase();
           if (cwd === vaultBase) files.add(file);
           else nonVault[file] = 1;
@@ -1498,41 +1646,26 @@ module.exports = class SkillInsightPlugin extends Plugin {
         }
       }
       if (!files.size) {
-        reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个已压缩归档跳过），无可读转录文件${zstdMissing ? '（Node 运行时缺少 zstd 支持，DSH 转录已跳过）' : ''}`);
+        reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个已压缩归档跳过），无可读转录文件${zstdMissing ? '（Node 运行时缺少 zstd 支持，DSH 转录已跳过）' : ''}${skipped ? `（${skipped} 个文件读取异常或超过上限）` : ''}`);
         continue;
       }
       let agentAdded = 0;
       for (const file of files) {
+        checkCollectionAbort(signal);
         let stat;
         try { stat = await fs.stat(file); } catch { continue; }
         // 首扫窗口外的旧文件：偏移量直接记到末尾（标记已读），后续追加仍增量采集
         if (stat.mtimeMs < windowStart) { offsets[file] = stat.size; continue; }
         let start = Number(offsets[file]) || 0;
+        // Old collectors counted an empty split tail as one byte. Rewind once
+        // even if the file has since grown, so its first appended byte is kept.
+        if (agent !== 'dsh' && legacyCursors && start > 0) {
+          start--;
+          offsets[file] = start;
+        }
         if (start > stat.size) start = 0; // 文件被重写/截断时重新读取
         if (start === stat.size) continue;
-        let complete = '';
-        let cursor = start;
-        if (agent === 'dsh') {
-          // zstd 无字节级增量语义：文件有新增就整包解码重解析，靠 auto_key 确定性去重
-          const decoded = zstdDecodeText(file);
-          if (decoded === null) { zstdMissing = true; continue; }
-          complete = decoded;
-          cursor = 0;
-          offsets[file] = stat.size;
-        } else {
-          let buffer;
-          try {
-            const handle = await fs.open(file, 'r');
-            try {
-              buffer = Buffer.alloc(stat.size - start);
-              await handle.read(buffer, 0, buffer.length, start);
-            } finally { await handle.close(); }
-          } catch { continue; }
-          const text = buffer.toString('utf8');
-          const newline = text.lastIndexOf('\n');
-          if (newline < 0) continue; // 尾部行尚未写完整，等下次追加
-          complete = text.slice(0, newline + 1);
-        }
+        let cursor = agent === 'dsh' ? 0 : start;
         const mtime = stat.mtime.toISOString();
         const fileSession = path.basename(path.dirname(file)).startsWith('session-')
           ? path.basename(path.dirname(file))
@@ -1541,69 +1674,81 @@ module.exports = class SkillInsightPlugin extends Plugin {
         let sessionTime = ''; // 会话起始时间，作行时间戳缺失时的兜底
         const recorded = new Set(); // 本会话已记账的技能（路径信号按会话去重）
         const fileRecords = []; // 先攒后审：跨层去重后再出账
-        for (const raw of complete.split('\n')) {
-          const lineStart = cursor;
-          cursor += Buffer.byteLength(raw, 'utf8') + 1;
-          if (!raw.trim()) continue;
-          let line;
-          try { line = JSON.parse(raw); } catch { continue; }
-          if (agent === 'codex' && line.type === 'session_meta' && line.payload?.session_id) {
-            sessionId = String(line.payload.session_id);
-            if (line.timestamp) sessionTime = String(line.timestamp);
-          }
-          if (agent === 'dsh' && line.type === 'session') {
-            sessionId = String(line.id || sessionId);
-            if (line.createdAt) sessionTime = new Date(line.createdAt).toISOString();
-          }
-          if (sessionId === fileSession && line.sessionId) sessionId = String(line.sessionId);
-          // 时间取值链：行时间戳（UTC ISO / epoch 毫秒）→ 会话起始时间 → 文件 mtime
-          const parsed = new Date(line.timestamp ?? line.time ?? sessionTime);
-          const time = Number.isNaN(parsed.getTime()) ? mtime : parsed.toISOString();
-          if (!known.size) continue;
-          const inWindow = !firstScan || new Date(time).getTime() >= windowStart; // 首扫只认近 7 天
-          const records = []; // {skillId, kind: 'explicit'|'mention'|'read'}
-          for (const hint of agent === 'dsh' ? dshSkillHints(line) : findSkillToolCalls(line)) {
-            const id = normalizeSkillHint(hint);
-            if (known.has(id)) records.push({ skillId: id, kind: 'explicit' });
-          }
-          // 层3：用户消息中的 $技能（各后端）/ 斜杠调用（DSH）——每条消息每技能计 1 次调用，逐消息累加
-          for (const text of userMessageTexts(line, agent)) {
-            const mentioned = new Set();
-            for (const match of text.matchAll(MENTION_RE)) {
-              if (known.has(match[1])) mentioned.add(match[1]);
+        try {
+          for await (const item of transcriptLines(file, {
+            start: agent === 'dsh' ? 0 : start, end: stat.size - 1, compressed: agent === 'dsh', signal,
+          })) {
+            const raw = item.raw;
+            const lineStart = item.start;
+            cursor = item.end;
+            if (!raw.trim()) continue;
+            let line;
+            try { line = JSON.parse(raw); } catch { continue; }
+            if (!line || typeof line !== 'object') continue;
+            if (agent === 'codex' && line.type === 'session_meta' && line.payload?.session_id) {
+              sessionId = String(line.payload.session_id);
+              if (line.timestamp) sessionTime = String(line.timestamp);
             }
-            if (agent === 'dsh') {
-              for (const match of text.matchAll(SLASH_RE)) {
+            if (agent === 'dsh' && line.type === 'session') {
+              sessionId = String(line.id || sessionId);
+              const created = new Date(line.createdAt);
+              if (!Number.isNaN(created.getTime())) sessionTime = created.toISOString();
+            }
+            if (sessionId === fileSession && line.sessionId) sessionId = String(line.sessionId);
+            // 时间取值链：行时间戳（UTC ISO / epoch 毫秒）→ 会话起始时间 → 文件 mtime
+            const parsed = new Date(line.timestamp ?? line.time ?? sessionTime);
+            const time = Number.isNaN(parsed.getTime()) ? mtime : parsed.toISOString();
+            if (!known.size) continue;
+            const inWindow = !firstScan || new Date(time).getTime() >= windowStart; // 首扫只认近 7 天
+            const records = []; // {skillId, kind: 'explicit'|'mention'|'read'}
+            for (const hint of agent === 'dsh' ? dshSkillHints(line) : findSkillToolCalls(line)) {
+              const id = normalizeSkillHint(hint);
+              if (known.has(id)) records.push({ skillId: id, kind: 'explicit' });
+            }
+            // 层3：用户消息中的 $技能（各后端）/ 斜杠调用（DSH）——每条消息每技能计 1 次调用，逐消息累加
+            for (const text of userMessageTexts(line, agent)) {
+              const mentioned = new Set();
+              for (const match of text.matchAll(MENTION_RE)) {
                 if (known.has(match[1])) mentioned.add(match[1]);
               }
-            }
-            for (const id of mentioned) records.push({ skillId: id, kind: 'mention' });
-          }
-          if (!records.length) {
-            // 层2（兜底）：命令中定向读取 SKILL.md 即为使用信号——一条命令出现多个技能路径
-            // 各计 1 次（会话内去重）；补丁写操作（Add/Update/Delete File:）不计；
-            // 单条命令出现 ≥6 个技能路径视为脚本化批量扫描，整条忽略。输出与正文不参与匹配。
-            const cmdText = commandTextsOf(line).join('\n');
-            if (cmdText) {
-              const reads = new Set();
-              for (const match of cmdText.matchAll(SKILL_PATH_RE)) {
-                const id = match[1];
-                if (!known.has(id)) continue;
-                const before = cmdText.slice(Math.max(0, match.index - 40), match.index);
-                if (/(Add|Update|Delete) File:\s*\S*$/u.test(before)) continue;
-                reads.add(id);
+              if (agent === 'dsh') {
+                for (const match of text.matchAll(SLASH_RE)) {
+                  if (known.has(match[1])) mentioned.add(match[1]);
+                }
               }
-              if (reads.size && reads.size < 6) {
-                for (const id of reads) records.push({ skillId: id, kind: 'read' });
+              for (const id of mentioned) records.push({ skillId: id, kind: 'mention' });
+            }
+            if (!records.length) {
+              // 层2（兜底）：命令中定向读取 SKILL.md 即为使用信号——一条命令出现多个技能路径
+              // 各计 1 次（会话内去重）；补丁写操作（Add/Update/Delete File:）不计；
+              // 单条命令出现 ≥6 个技能路径视为脚本化批量扫描，整条忽略。输出与正文不参与匹配。
+              const cmdText = commandTextsOf(line).join('\n');
+              if (cmdText) {
+                const reads = new Set();
+                for (const match of cmdText.matchAll(SKILL_PATH_RE)) {
+                  const id = match[1];
+                  if (!known.has(id)) continue;
+                  const before = cmdText.slice(Math.max(0, match.index - 40), match.index);
+                  if (/(Add|Update|Delete) File:\s*\S*$/u.test(before)) continue;
+                  reads.add(id);
+                }
+                if (reads.size && reads.size < 6) {
+                  for (const id of reads) records.push({ skillId: id, kind: 'read' });
+                }
               }
             }
+            if (!inWindow) continue;
+            for (const { skillId, kind } of records) {
+              if (kind === 'read' && recorded.has(skillId)) continue;
+              if (kind === 'read') recorded.add(skillId);
+              fileRecords.push({ skillId, kind, time, lineStart });
+            }
           }
-          if (!inWindow) continue;
-          for (const { skillId, kind } of records) {
-            if (kind === 'read' && recorded.has(skillId)) continue;
-            if (kind === 'read') recorded.add(skillId);
-            fileRecords.push({ skillId, kind, time, lineStart });
-          }
+        } catch (error) {
+          if (error.name === 'AbortError') throw error;
+          if (error.code === 'ZSTD_UNAVAILABLE') zstdMissing = true;
+          skipped++;
+          continue; // A failed or over-limit file must not advance its checkpoint.
         }
         // 跨层去重：显式调用 > $调用 > 路径读取——伴生动作让位，同一次调用只记最强信号
         const explicitSkills = new Set(fileRecords.filter(item => item.kind === 'explicit').map(item => item.skillId));
@@ -1634,12 +1779,14 @@ module.exports = class SkillInsightPlugin extends Plugin {
           });
           agentAdded++;
         }
-        if (agent !== 'dsh' && known.size) offsets[file] = cursor; // dsh 在解码时已按压缩大小记账；其余后端：一张卡都没有时不推进游标，首次建卡后可全量补采
+        if (known.size) offsets[file] = agent === 'dsh' ? stat.size : cursor;
       }
       added += agentAdded;
-      reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个压缩归档跳过）· 本 vault 命中 ${files.size} 个转录 · 新增 ${agentAdded} 条${config.globalScan ? '（含全局兜底）' : ''}${zstdMissing ? '（部分转录缺 zstd 支持已跳过）' : ''}`);
+      reports.push(`${agent}:注册表 ${entries.length} 会话（${archived} 个压缩归档跳过）· 本 vault 命中 ${files.size} 个转录 · 新增 ${agentAdded} 条${config.globalScan ? '（含全局兜底）' : ''}${zstdMissing ? '（部分转录缺 zstd 支持已跳过）' : ''}${skipped ? `（${skipped} 个文件读取异常或超过上限，已保留原读取位置）` : ''}`);
     }
+    checkCollectionAbort(signal);
     this.store.ingest.everScanned = true; // 区分「首扫限 7 天」与「回扫不限时」
+    this.store.ingest.cursorVersion = 1;
     if (rescanNote) reports.push(rescanNote);
     await this.persist(); // 游标/回扫标记每次落盘，避免 refreshStore 从磁盘回读后丢状态
     return { added, reports, firstScan };
