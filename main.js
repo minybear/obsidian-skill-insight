@@ -1036,13 +1036,26 @@ class SkillInsightView extends ItemView {
     const changes = this.filtered().changes;
     if (!changes.length) { el(box, 'p', 'skill-insight-muted', '还没有真实技能迭代记录。r0 基线不算一次迭代。'); return; }
     const skillCount = new Set(changes.map(item => item.skill_id)).size;
-    el(box, 'p', 'skill-insight-muted', `本期共 ${changes.length} 次迭代，覆盖 ${skillCount} 个技能；点击事件可跳转到对应技能明细。`);
+    el(box, 'p', 'skill-insight-muted', `本期共 ${changes.length} 次迭代，覆盖 ${skillCount} 个技能；点击节点可跳转到对应技能明细。`);
+    // 按天分组的竖向时间轴：日期分隔 → 节点（圆点 + 内容卡）
+    const timeline = el(box, 'div', 'skill-insight-timeline');
+    let lastDay = '';
     for (const event of changes) {
-      const item = el(box, 'button', 'skill-insight-change-event');
-      el(item, 'time', '', shortDate(event.time));
-      el(item, 'strong', '', `${event.skill_id} · ${event.revision || '未标版本'}`);
-      el(item, 'span', '', event.reason || '未注明原因');
-      el(item, 'small', '', `验收：${event.test_result || '未登记'} · ${String(event.before_sha256 || '').slice(0, 8)} → ${String(event.after_sha256 || '').slice(0, 8)}`);
+      const day = localDay(event.time);
+      if (day && day !== lastDay) {
+        lastDay = day;
+        const [y, m, d] = day.split('-');
+        el(timeline, 'div', 'skill-insight-tl-day', `${Number(m)}月${Number(d)}日${y !== String(new Date().getFullYear()) ? ' · ' + y : ''}`);
+      }
+      const item = el(timeline, 'button', 'skill-insight-tl-event');
+      el(item, 'span', 'skill-insight-tl-dot');
+      const body = el(item, 'div', 'skill-insight-tl-body');
+      const head = el(body, 'div', 'skill-insight-tl-head');
+      el(head, 'time', '', shortDate(event.time).slice(-5));
+      el(head, 'strong', '', event.skill_id);
+      el(head, 'span', 'skill-insight-tl-rev', event.revision || '未标版本');
+      el(body, 'div', 'skill-insight-tl-reason', event.reason || '未注明原因');
+      el(body, 'div', 'skill-insight-tl-meta', `验收：${event.test_result || '未登记'} · ${String(event.before_sha256 || '').slice(0, 8)} → ${String(event.after_sha256 || '').slice(0, 8)}`);
       item.addEventListener('click', () => this.selectSkill(event.skill_id));
     }
   }
